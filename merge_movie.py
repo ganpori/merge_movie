@@ -1,8 +1,8 @@
 import datetime
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 import upload_video
 
@@ -74,7 +74,9 @@ def _merge_movie_from_list_path(list_path_mp4_sorted):
             f"{path_output_mp4.stem}_"
         )  # ファイル名に_を追加し続ける
     str_ffmpeg_command = f"ffmpeg -f concat -safe 0 -i {str_path_file_list_txt} -c copy  {path_output_mp4}"
-    subprocess.run(str_ffmpeg_command.split())  # raspi上ではlistに分割されてないと認識されないので分割する
+    subprocess.run(
+        str_ffmpeg_command.split()
+    )  # raspi上ではlistに分割されてないと認識されないので分割する
     return path_output_mp4
 
 
@@ -123,7 +125,7 @@ def get_path_data_dir():
             if path_data_dir_candidate.exists():
                 path_data_dir = path_data_dir_candidate
         if path_data_dir is None:
-            raise FileNotFoundError(f"data dir is not found")
+            raise FileNotFoundError("data dir is not found")
     return path_data_dir
 
 

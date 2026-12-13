@@ -1,16 +1,16 @@
 import http.client
-import httplib2
 import os
-from pathlib import Path
 import pickle
 import random
 import time
+from pathlib import Path
 
+import httplib2
+from google.auth.transport.requests import Request
+from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.auth.transport.requests import Request
 
 """
 公式サンプルページ:https://developers.google.com/youtube/v3/guides/uploading_a_video?hl=ja
@@ -68,7 +68,7 @@ def get_authenticated_service():
     # サーバーアプリでoauthするためのgoogle公式説明
     # https://developers.google.com/youtube/v3/guides/auth/server-side-web-apps?hl=ja#python
 
-    #　oauthの説明、リフレッシュトークン、アクセストークン
+    # 　oauthの説明、リフレッシュトークン、アクセストークン
     # https://logmi.jp/tech/articles/325886  oauthの概要
     # https://logmi.jp/tech/articles/325887　認可フローの説明
     # https://logmi.jp/tech/articles/325888  リフレッシュトークンの説明
@@ -81,7 +81,9 @@ def get_authenticated_service():
         with open("token.pickle", "rb") as token:
             creds = pickle.load(token)
     # If there are no (valid) credentials available, let the user log in.
-    if not creds or not creds.valid:  # credsがNoneの場合でもorで先にnot credsが評価されるからcreds.validが存在しなくてもよい
+    if (
+        not creds or not creds.valid
+    ):  # credsがNoneの場合でもorで先にnot credsが評価されるからcreds.validが存在しなくてもよい
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
