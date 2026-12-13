@@ -7,3 +7,5 @@ client_secret*.json
 credentials.json
 token*.pickle
 token*.json
+
+.merge_movie/

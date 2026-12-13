@@ -1,191 +1,242 @@
-import datetime
 import math
 import os
+import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 import upload_video
+from movie_runtime import Progress, UserError, cli, info
+
+CAMERA_DIR = Path("DCIM/DJI_001")
+GROUP_GAP_NS = 3600 * 1_000_000_000
+MIB = 1024**2
 
 
-def sort_list_path_gopro_mp4(list_path_mp4):
-    return sorted(list_path_mp4, key=lambda path: (path.stat().st_mtime_ns, path.name))
+def storage_roots() -> Iterator[Path]:
+    if os.name == "nt":
+        from ctypes import windll
+
+        drives = windll.kernel32.GetLogicalDrives()
+        for index in range(26):
+            if drives & (1 << index):
+                drive = f"{chr(ord('A') + index)}:/"
+                # Some USB card readers report DRIVE_FIXED instead of DRIVE_REMOVABLE.
+                if windll.kernel32.GetDriveTypeW(drive) in (2, 3):
+                    yield Path(drive)
+    else:
+        for base in (Path("/media"), Path("/run/media")):
+            yield from base.glob("*/*")
+        yield from Path("/media").glob("*")
 
 
-def calc_file_mtime(path_file):
-    # atime	アクセス時間	指定日数内にアクセスされたファイル
-    # ctime	作成時間	指定日数内に属性変更されたファイル
-    # mtime	修正時間（iノード管理）	指定日数内に修正、更新されたファイル
-    file_stat = path_file.stat()
-    datetime_mtime = datetime.datetime.fromtimestamp(
-        file_stat.st_mtime
-    )  # mtimeはファイルの最終更新日時.JSTかUTC化に注意。windowsでやった時はなぜかJSTになってた
-    return datetime_mtime
+def mp4_files(folder: Path) -> Iterator[Path]:
+    for path in folder.iterdir():
+        if path.suffix.lower() == ".mp4" and path.is_file():
+            yield path.absolute()
 
 
-def count_activity_number_by_mtime_diff(list_path_mp4_sorted):
-    # 活動は一回か二回のどちらかになるはずだからactivity_numberの値は1か2しか想定しない。
-    activity_number = 1
-    list_mtime = [calc_file_mtime(path_mp4) for path_mp4 in list_path_mp4_sorted]
-    list_mtime_diff = [
-        mtime - list_mtime[i - 1] for i, mtime in enumerate(list_mtime)
-    ]  # 0個めと-1個めの比較で-のdiffが出てくるけど判定時にマイナスであれば引っかからないから問題なし。ただ取扱注意。
+def get_path_data_dir() -> Path:
+    if override := os.getenv("MERGE_MOVIE_INPUT"):
+        folder = Path(override).expanduser()
+        if not folder.is_dir():
+            raise UserError(f"MERGE_MOVIE_INPUT のフォルダが見つかりません: {folder}")
+        return folder
 
-    threshold_time = datetime.timedelta(hours=1)
-    for mtime_diff in list_mtime_diff:
-        if mtime_diff > threshold_time:
-            activity_number += 1
-    if activity_number > 2:
-        raise ValueError(f"動画が３分割以上されてます。{activity_number=}")
-    return activity_number
-
-
-def _get_border_index(list_path_sorted):
-    threshold_time = datetime.timedelta(hours=1)
-    list_mtime = [calc_file_mtime(path_mp4) for path_mp4 in list_path_sorted]
-    for i, mtime in enumerate(list_mtime):
-        mtime_diff = (
-            mtime - list_mtime[i - 1]
-        )  # 0個めと-1個めの比較で-のdiffが出てくるけど判定時にマイナスであれば引っかからないから問題なし。ただ取扱注意。
-        if mtime_diff > threshold_time:
-            border_index = i
-    return border_index
+    candidates = set()
+    for root in storage_roots():
+        folder = root / CAMERA_DIR
+        if folder.is_dir() and any(mp4_files(folder)):
+            candidates.add(folder.resolve())
+    if not candidates:
+        raise UserError(
+            "SDカードの DCIM/DJI_001 に MP4 が見つかりません。接続を確認するか MERGE_MOVIE_INPUT を指定してください。"
+        )
+    if len(candidates) > 1:
+        names = ", ".join(map(str, sorted(candidates)))
+        raise UserError(
+            f"候補が複数あります。MERGE_MOVIE_INPUT で対象を指定してください: {names}"
+        )
+    return candidates.pop()
 
 
-def video_duration(path):
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=duration",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+def group_clips(folder: Path) -> list[list[Path]]:
+    clips = sorted((p.stat().st_mtime_ns, p.name, p) for p in mp4_files(folder))
+    if not clips:
+        raise UserError(f"MP4がありません: {folder}")
+    groups: list[list[Path]] = [[]]
+    previous = clips[0][0]
+    for timestamp, _, path in clips:
+        if timestamp - previous > GROUP_GAP_NS:
+            groups.append([])
+        groups[-1].append(path)
+        previous = timestamp
+    if len(groups) > 2:
+        raise UserError(
+            f"撮影が{len(groups)}回に分かれています。1～2回分ずつ処理してください。"
+        )
+    return groups
+
+
+def check_free_space(groups: list[list[Path]]) -> None:
+    size = sum(path.stat().st_size for group in groups for path in group)
+    required = size + max(64 * MIB, size // 100)
+    free = shutil.disk_usage(Path.cwd()).free
+    if free < required:
+        raise UserError(
+            f"保存先 {Path.cwd()} の空き容量が不足しています。必要 {math.ceil(required / MIB):,} MiB、空き {free // MIB:,} MiB"
+        )
+    info(
+        f"入力 {sum(map(len, groups))} 本、{size / MIB:,.1f} MiB。保存先の空き {free // MIB:,} MiB"
     )
-    value = result.stdout.strip()
-    if value in ("", "N/A"):
-        raise ValueError(f"映像の長さを取得できません: {path}")
-    seconds = float(value)
+
+
+def video_duration(path: Path) -> float:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=duration",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        seconds = float(result.stdout.strip())
+    except FileNotFoundError as exc:
+        raise UserError(
+            "ffprobe が見つかりません。FFmpeg のインストールと PATH を確認してください。"
+        ) from exc
+    except (subprocess.CalledProcessError, ValueError) as exc:
+        raise UserError(
+            f"映像の長さを取得できません。動画の破損や形式を確認してください: {path.name}"
+        ) from exc
     if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"映像の長さが不正です: {path}")
+        raise UserError(f"映像の長さが不正です: {path.name}")
     return seconds
 
 
-def _merge_movie_from_list_path(list_path_mp4_sorted):
-    expected = sum(video_duration(path) for path in list_path_mp4_sorted)
-    output = Path(f"{calc_file_mtime(list_path_mp4_sorted[0]):%Y%m%d}.mp4")
+def write_manifest(manifest: Path, clips: list[Path]) -> None:
+    with manifest.open("w", encoding="utf-8", newline="\n") as fp:
+        for path in clips:
+            name = path.absolute().as_posix()
+            if "\n" in name or "\r" in name:
+                raise UserError("動画のパスに改行が含まれています")
+            escaped = name.replace("'", "'\\''")
+            fp.write(f"file '{escaped}'\n")
+
+
+def run_ffmpeg(manifest: Path, partial: Path, duration: float) -> None:
+    command = [
+        "ffmpeg",
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(manifest),
+        "-c",
+        "copy",
+        str(partial),
+    ]
+    progress = Progress("動画結合", duration, unit="秒")
+    try:
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, encoding="utf-8", errors="replace"
+        )
+    except FileNotFoundError as exc:
+        raise UserError(
+            "ffmpeg が見つかりません。インストールと PATH を確認してください。"
+        ) from exc
+    with process:
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                key, _, value = line.strip().partition("=")
+                if key == "out_time_us" and value.isdigit():
+                    progress.update(int(value) / 1_000_000)
+            code = process.wait()
+        except BaseException:
+            process.kill()
+            raise
+    if code:
+        raise UserError(
+            f"FFmpeg が結合に失敗しました（終了コード {code}）。入力動画と保存先の空き容量を確認してください。"
+        )
+    progress.finish()
+
+
+def publish(partial: Path, output: Path) -> Path:
+    while True:
+        try:
+            if os.name == "nt":
+                partial.rename(output)
+            else:
+                os.link(partial, output)
+            return output
+        except FileExistsError:
+            output = output.with_stem(output.stem + "_")
+
+
+def merge_clips(clips: list[Path]) -> Path:
+    expected = sum(video_duration(path) for path in clips)
+    date = datetime.fromtimestamp(clips[0].stat().st_mtime)
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         manifest = Path(tmp) / "clips.txt"
         partial = Path(tmp) / "merged.mp4"
-        with manifest.open("w", encoding="utf-8", newline="\n") as fp:
-            for path in list_path_mp4_sorted:
-                name = path.absolute().as_posix()
-                if "\n" in name or "\r" in name:
-                    raise ValueError("動画のパスに改行が含まれています")
-                escaped = name.replace("'", "'\\''")
-                fp.write(f"file '{escaped}'\n")
-
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-n",
-                "-loglevel",
-                "error",
-                "-xerror",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(manifest),
-                "-c",
-                "copy",
-                str(partial),
-            ],
-            check=True,
-        )
+        write_manifest(manifest, clips)
+        run_ffmpeg(manifest, partial, expected)
         if not partial.is_file() or not partial.stat().st_size:
-            raise ValueError("結合した動画が空か存在しません")
+            raise UserError("結合した動画が空か存在しません")
         actual = video_duration(partial)
         # Audio padding can shift the next clip's starting timestamp.
-        tolerance = min(0.1 * len(list_path_mp4_sorted), expected * 0.05)
+        tolerance = min(0.1 * len(clips), expected * 0.05)
         if abs(expected - actual) > tolerance:
-            raise ValueError(
+            raise UserError(
                 f"動画の長さが一致しません: 入力 {expected:.3f}秒, 出力 {actual:.3f}秒"
             )
-        while True:
-            try:
-                if os.name == "nt":
-                    partial.rename(output)
-                else:
-                    os.link(partial, output)
-                return output
-            except FileExistsError:
-                output = output.with_stem(output.stem + "_")
+        return publish(partial, Path(f"{date:%Y%m%d}.mp4"))
 
 
-def main(path_data_dir):
-    list_path_mp4 = [
-        path.absolute()
-        for path in path_data_dir.glob("*")
-        if path.suffix.lower() == ".mp4" and path.is_file()
-    ]
-    if not list_path_mp4:
-        raise FileNotFoundError(f"MP4がありません: {path_data_dir}")
-
-    # ffmpegに与えるファイル一覧txtの作成
-    list_path_mp4_sorted = sort_list_path_gopro_mp4(list_path_mp4=list_path_mp4)
-    activity_number = count_activity_number_by_mtime_diff(
-        list_path_mp4_sorted
-    )  # 何種類あるか判断。1 or 2のみ想定
-    # その種類の数に合わせてlistを分割
-
-    # listの数に合わせて結合を実行
-    if activity_number == 1:
-        path_output_mp4 = _merge_movie_from_list_path(list_path_mp4_sorted)
-        return [path_output_mp4]  # リストで返してその中身をuploadするようにする
-    elif activity_number == 2:
-        border_index = _get_border_index(list_path_mp4_sorted)
-
-        path_output_mp4_first = _merge_movie_from_list_path(
-            list_path_mp4_sorted[:border_index]
+def main(path_data_dir: Path) -> list[Path]:
+    if path_data_dir.resolve() == Path.cwd():
+        raise UserError(
+            "入力と保存先が同じです。動画のフォルダとは別の場所で実行してください。"
         )
-        path_output_mp4_second = _merge_movie_from_list_path(
-            list_path_mp4_sorted[border_index:]
-        )
-        return [path_output_mp4_first, path_output_mp4_second]
-    else:
-        raise ValueError
+    groups = group_clips(path_data_dir)
+    check_free_space(groups)
+    outputs = []
+    for index, clips in enumerate(groups, start=1):
+        info(f"結合開始 {index}/{len(groups)}（{len(clips)} 本）")
+        output = merge_clips(clips)
+        info(f"検証完了 {output}")
+        outputs.append(output)
+    return outputs
 
 
-def get_path_data_dir():
-    if os.name == "nt":
-        path_data_dir = Path("D:/DCIM/DJI_001")
-    elif os.name == "posix":
-        path_data_dir = None
-        for path_sd_dir in Path("/media/taikirq/").glob("*"):
-            path_data_dir_candidate = path_sd_dir / "DCIM/DJI_001/"
-            if path_data_dir_candidate.exists():
-                path_data_dir = path_data_dir_candidate
-        if path_data_dir is None:
-            raise FileNotFoundError("data dir is not found")
-    return path_data_dir
-
-
-def run(path_data_dir):
-    upload_video.get_authenticated_service()
+def run(path_data_dir: Path) -> None:
     for output in main(path_data_dir):
         upload_video.main(path_upload_file=output)
 
 
 if __name__ == "__main__":
-    run(get_path_data_dir())
+    cli(lambda: run(get_path_data_dir()))
