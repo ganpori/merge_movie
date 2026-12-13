@@ -2,3 +2,8 @@
 *.mp3
 __pycache__
 *.LRF
+
+client_secret*.json
+credentials.json
+token*.pickle
+token*.json

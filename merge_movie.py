@@ -1,4 +1,5 @@
 import datetime
+import math
 import os
 import subprocess
 import tempfile
@@ -8,12 +9,7 @@ import upload_video
 
 
 def sort_list_path_gopro_mp4(list_path_mp4):
-    dict_path_mtime = {
-        calc_file_mtime(path_mp4): path_mp4 for path_mp4 in list_path_mp4
-    }
-    list_mtime_sorted = sorted(dict_path_mtime.keys())
-    list_path_sorted = [dict_path_mtime[mtime] for mtime in list_mtime_sorted]
-    return list_path_sorted
+    return sorted(list_path_mp4, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
 def calc_file_mtime(path_file):
@@ -56,32 +52,95 @@ def _get_border_index(list_path_sorted):
     return border_index
 
 
-def _merge_movie_from_list_path(list_path_mp4_sorted):
-    list_txt_str = [
-        f"file {path.as_posix()}\n" for path in list_path_mp4_sorted
-    ]  # as_posixでバックスラッシュをやめないとffmpegが認識しない
-    with tempfile.NamedTemporaryFile(
-        mode="w+", encoding="utf-8", delete=False
-    ) as fp:  # namedじゃないとdeleteオプションが存在しない
-        str_path_file_list_txt = fp.name
-        fp.writelines(list_txt_str)
+def video_duration(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    value = result.stdout.strip()
+    if value in ("", "N/A"):
+        raise ValueError(f"映像の長さを取得できません: {path}")
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"映像の長さが不正です: {path}")
+    return seconds
 
-    # 出力される動画データ名の作成
-    datetime_latest_file_mtime = calc_file_mtime(list_path_mp4_sorted[0])
-    path_output_mp4 = Path(f"{datetime_latest_file_mtime.strftime('%Y%m%d')}.mp4")
-    while path_output_mp4.exists():
-        path_output_mp4 = path_output_mp4.with_stem(
-            f"{path_output_mp4.stem}_"
-        )  # ファイル名に_を追加し続ける
-    str_ffmpeg_command = f"ffmpeg -f concat -safe 0 -i {str_path_file_list_txt} -c copy  {path_output_mp4}"
-    subprocess.run(
-        str_ffmpeg_command.split()
-    )  # raspi上ではlistに分割されてないと認識されないので分割する
-    return path_output_mp4
+
+def _merge_movie_from_list_path(list_path_mp4_sorted):
+    expected = sum(video_duration(path) for path in list_path_mp4_sorted)
+    output = Path(f"{calc_file_mtime(list_path_mp4_sorted[0]):%Y%m%d}.mp4")
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        manifest = Path(tmp) / "clips.txt"
+        partial = Path(tmp) / "merged.mp4"
+        with manifest.open("w", encoding="utf-8", newline="\n") as fp:
+            for path in list_path_mp4_sorted:
+                name = path.absolute().as_posix()
+                if "\n" in name or "\r" in name:
+                    raise ValueError("動画のパスに改行が含まれています")
+                escaped = name.replace("'", "'\\''")
+                fp.write(f"file '{escaped}'\n")
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-n",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(manifest),
+                "-c",
+                "copy",
+                str(partial),
+            ],
+            check=True,
+        )
+        if not partial.is_file() or not partial.stat().st_size:
+            raise ValueError("結合した動画が空か存在しません")
+        actual = video_duration(partial)
+        # Audio padding can shift the next clip's starting timestamp.
+        tolerance = min(0.1 * len(list_path_mp4_sorted), expected * 0.05)
+        if abs(expected - actual) > tolerance:
+            raise ValueError(
+                f"動画の長さが一致しません: 入力 {expected:.3f}秒, 出力 {actual:.3f}秒"
+            )
+        while True:
+            try:
+                if os.name == "nt":
+                    partial.rename(output)
+                else:
+                    os.link(partial, output)
+                return output
+            except FileExistsError:
+                output = output.with_stem(output.stem + "_")
 
 
 def main(path_data_dir):
-    list_path_mp4 = [path.absolute() for path in path_data_dir.glob("*.MP4")]
+    list_path_mp4 = [
+        path.absolute()
+        for path in path_data_dir.glob("*")
+        if path.suffix.lower() == ".mp4" and path.is_file()
+    ]
+    if not list_path_mp4:
+        raise FileNotFoundError(f"MP4がありません: {path_data_dir}")
 
     # ffmpegに与えるファイル一覧txtの作成
     list_path_mp4_sorted = sort_list_path_gopro_mp4(list_path_mp4=list_path_mp4)
@@ -108,13 +167,6 @@ def main(path_data_dir):
         raise ValueError
 
 
-def remove_all_files_in_dir(path_data_dir):
-    for path_data in path_data_dir.glob("*"):
-        print(f"remove {path_data}")
-        path_data.unlink()
-    return
-
-
 def get_path_data_dir():
     if os.name == "nt":
         path_data_dir = Path("D:/DCIM/DJI_001")
@@ -129,16 +181,11 @@ def get_path_data_dir():
     return path_data_dir
 
 
-if __name__ == "__main__":
-    path_data_dir = get_path_data_dir()
-    upload_video.get_authenticated_service()  # 早めに一回認証しておいて勝手にアップロードされるようにしておく
-    list_path_output_mp4 = main(
-        path_data_dir
-    )  # sdカードから結合して作成した動画のパスを返り値で取得。upload関数に渡す
-    remove_all_files_in_dir(
-        path_data_dir
-    )  # 動画結合できたらその元データ削除。ただディスク容量満タンだったりすると結合できてなくても削除してしまう可能性あり。要注意。
+def run(path_data_dir):
+    upload_video.get_authenticated_service()
+    for output in main(path_data_dir):
+        upload_video.main(path_upload_file=output)
 
-    for path_output_mp4 in list_path_output_mp4:
-        upload_video.main(path_upload_file=path_output_mp4)
-        path_output_mp4.unlink()  # uploadがエラーなく成功したらその動画を削除。ラズパイ上で操作する数を減らすため。
+
+if __name__ == "__main__":
+    run(get_path_data_dir())
